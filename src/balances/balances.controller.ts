@@ -16,4 +16,15 @@ export class BalancesController {
   ) {
     return this.balancesService.getBalance(userId, { startDate, endDate });
   }
+
+  @Get('egg-unit-cost')
+  @UseGuards(JwtGuard)
+  getWeeklyEggUnitCost(
+    @GetUser('id') userId: string,
+    @Query('weekStart') weekStart?: string,
+    @Query('weeks') weeks?: string,
+  ) {
+    const parsedWeeks = weeks ? Math.min(12, Math.max(1, parseInt(weeks, 10) || 1)) : 1;
+    return this.balancesService.getWeeklyEggUnitCost(userId, weekStart, parsedWeeks);
+  }
 }

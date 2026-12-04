@@ -516,4 +516,389 @@ export class BalancesService {
       topBuyers,
     };
   }
+
+  async getWeeklyEggUnitCost(
+    userId: string,
+    weekStartStr?: string,
+    weeksCount = 1,
+  ) {
+    // Normalize anchor Monday in UTC
+    let anchorMonday: Date;
+    if (weekStartStr && /^\d{4}-\d{2}-\d{2}$/.test(weekStartStr)) {
+      const [y, m, d] = weekStartStr.split('-').map(Number);
+      const parsed = new Date(Date.UTC(y, m - 1, d));
+      const day = parsed.getUTCDay();
+      const diffToMonday = day === 0 ? -6 : 1 - day;
+      parsed.setUTCDate(parsed.getUTCDate() + diffToMonday);
+      anchorMonday = parsed;
+    } else {
+      const now = new Date();
+      const utcToday = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+      );
+      const day = utcToday.getUTCDay();
+      const diffToMonday = day === 0 ? -6 : 1 - day;
+      utcToday.setUTCDate(utcToday.getUTCDate() + diffToMonday);
+      anchorMonday = utcToday;
+    }
+
+    const weekEnd = new Date(anchorMonday);
+    weekEnd.setUTCDate(weekEnd.getUTCDate() + 6);
+    weekEnd.setUTCHours(23, 59, 59, 999);
+
+    const periodStart = new Date(anchorMonday);
+    periodStart.setUTCDate(periodStart.getUTCDate() - (weeksCount - 1) * 7);
+    periodStart.setUTCHours(0, 0, 0, 0);
+
+    // Always query an 8-week (or weeksCount, whichever is larger) window ending at weekEnd
+    const historyWeeks = Math.max(8, weeksCount);
+    const historyStart = new Date(anchorMonday);
+    historyStart.setUTCDate(historyStart.getUTCDate() - (historyWeeks - 1) * 7);
+    historyStart.setUTCHours(0, 0, 0, 0);
+
+    const historyStartKey = this.toDateKey(historyStart);
+    const weekEndKey = this.toDateKey(weekEnd);
+    const periodStartKey = this.toDateKey(periodStart);
+    const weekStartKey = this.toDateKey(anchorMonday);
+
+    const dateFilter = { gte: historyStart, lte: weekEnd };
+
+    const [
+      feedBags,
+      employeePayments,
+      cartons,
+      vaccineApplications,
+      otherExpenses,
+      chickensBought,
+      eggLayings,
+      sales,
+      arrivedChickens,
+      arrivedDeaths,
+    ] = await Promise.all([
+      this.prisma.feedBag.findMany({
+        where: { userId, date: dateFilter },
+        select: { date: true, totalAmount: true, amount: true },
+      }),
+      this.prisma.employeePayment.findMany({
+        where: { userId, date: dateFilter },
+        select: { date: true, amount: true },
+      }),
+      this.prisma.carton.findMany({
+        where: { userId, date: dateFilter },
+        select: { date: true, totalAmount: true },
+      }),
+      this.prisma.vaccineApplication.findMany({
+        where: { userId, dateApplied: dateFilter },
+        select: { dateApplied: true, totalCost: true },
+      }),
+      this.prisma.expense.findMany({
+        where: { userId, date: dateFilter },
+        select: {
+          date: true,
+          totalAmount: true,
+          category: { select: { name: true } },
+        },
+      }),
+      this.prisma.chicken.findMany({
+        where: { userId, date: dateFilter },
+        select: { date: true, totalCost: true },
+      }),
+      this.prisma.eggLaying.findMany({
+        where: {
+          userId,
+          date: { gte: historyStartKey, lte: weekEndKey },
+        },
+        select: { date: true, boxes: true, cartons: true },
+      }),
+      this.prisma.sale.findMany({
+        where: { userId, date: dateFilter },
+        select: {
+          date: true,
+          totalAmount: true,
+          Extra: true,
+          N1: true,
+          N2: true,
+          N3: true,
+          N4: true,
+        },
+      }),
+      this.prisma.chicken.aggregate({
+        where: { userId, hasArrived: true },
+        _sum: { amount: true },
+      }),
+      this.prisma.chickenDeath.aggregate({
+        where: { userId, chicken: { hasArrived: true } },
+        _sum: { amount: true },
+      }),
+    ]);
+
+    const activeChickensCount = Math.max(
+      0,
+      (arrivedChickens._sum.amount ?? 0) - (arrivedDeaths._sum.amount ?? 0),
+    );
+
+    const isInPeriod = (dateKey: string) =>
+      dateKey >= periodStartKey && dateKey <= weekEndKey;
+
+    // 1. Aggregate selected period production (grouped by distinct day)
+    const dailyEggsMap: Record<string, number> = {};
+    for (const el of eggLayings) {
+      const dKey = el.date.slice(0, 10);
+      if (!isInPeriod(dKey)) continue;
+      const eggs = (Number(el.boxes) || 0) * 360 + (Number(el.cartons) || 0) * 30;
+      dailyEggsMap[dKey] = (dailyEggsMap[dKey] || 0) + eggs;
+    }
+
+    const recordedDaysCount = Object.keys(dailyEggsMap).length;
+    const totalRecordedEggs = Object.values(dailyEggsMap).reduce((s, e) => s + e, 0);
+    const totalRecordedBoxes = totalRecordedEggs / 360;
+    const avgDailyEggs = recordedDaysCount > 0 ? totalRecordedEggs / recordedDaysCount : 0;
+    const avgDailyBoxes = avgDailyEggs / 360;
+    const weeklyEstimatedEggs = avgDailyEggs * 7;
+    const weeklyEstimatedBoxes = weeklyEstimatedEggs / 360;
+    const layingRatePercent =
+      activeChickensCount > 0 && avgDailyEggs > 0
+        ? Math.min(100, (avgDailyEggs / activeChickensCount) * 100)
+        : 0;
+
+    // 2. Aggregate selected period costs (raw total + weekly average)
+    const sumInPeriod = <T>(
+      items: T[],
+      getDate: (item: T) => Date,
+      getVal: (item: T) => number,
+    ) => {
+      let sum = 0;
+      let count = 0;
+      for (const item of items) {
+        const dKey = this.toDateKey(new Date(getDate(item)));
+        if (isInPeriod(dKey)) {
+          sum += Number(getVal(item)) || 0;
+          count++;
+        }
+      }
+      return { total: sum, weekly: sum / weeksCount, count };
+    };
+
+    const feedStats = sumInPeriod(feedBags, (x) => x.date, (x) => x.totalAmount);
+    const employeeStats = sumInPeriod(employeePayments, (x) => x.date, (x) => x.amount);
+    const cartonStats = sumInPeriod(cartons, (x) => x.date, (x) => x.totalAmount);
+    const vaccineStats = sumInPeriod(vaccineApplications, (x) => x.dateApplied, (x) => x.totalCost);
+    const otherStats = sumInPeriod(otherExpenses, (x) => x.date, (x) => x.totalAmount);
+    const chickenStats = sumInPeriod(chickensBought, (x) => x.date, (x) => x.totalCost);
+
+    const otherSubMap: Record<string, number> = {};
+    for (const oe of otherExpenses) {
+      const dKey = this.toDateKey(new Date(oe.date));
+      if (!isInPeriod(dKey)) continue;
+      const name = oe.category?.name || 'Sin categoría';
+      otherSubMap[name] = (otherSubMap[name] || 0) + (Number(oe.totalAmount) || 0);
+    }
+
+    const weeklyProductionCost =
+      feedStats.weekly +
+      employeeStats.weekly +
+      cartonStats.weekly +
+      vaccineStats.weekly +
+      otherStats.weekly;
+
+    const periodProductionCost =
+      feedStats.total +
+      employeeStats.total +
+      cartonStats.total +
+      vaccineStats.total +
+      otherStats.total;
+
+    const costPerEgg =
+      weeklyEstimatedEggs > 0 ? weeklyProductionCost / weeklyEstimatedEggs : 0;
+    const costPerCarton = costPerEgg * 30;
+    const costPerBox = costPerEgg * 360;
+
+    // 3. Sale price reference in the same period
+    let periodSalesRevenue = 0;
+    let periodSalesBoxes = 0;
+    for (const s of sales) {
+      const dKey = this.toDateKey(new Date(s.date));
+      if (!isInPeriod(dKey)) continue;
+      const boxes =
+        (Number(s.Extra) || 0) +
+        (Number(s.N1) || 0) +
+        (Number(s.N2) || 0) +
+        (Number(s.N3) || 0) +
+        (Number(s.N4) || 0);
+      periodSalesRevenue += Number(s.totalAmount) || 0;
+      periodSalesBoxes += boxes;
+    }
+
+    const avgSalePricePerBox =
+      periodSalesBoxes > 0 ? periodSalesRevenue / periodSalesBoxes : 0;
+    const avgSalePricePerCarton = avgSalePricePerBox / 12;
+    const avgSalePricePerEgg = avgSalePricePerBox / 360;
+
+    // 4. Build 8-week trend history
+    const weeklyHistory: Array<{
+      weekStart: string;
+      weekEnd: string;
+      label: string;
+      recordedDays: number;
+      avgDailyEggs: number;
+      weeklyEstimatedEggs: number;
+      weeklyEstimatedBoxes: number;
+      productionCost: number;
+      feedCost: number;
+      costPerEgg: number;
+      costPerCarton: number;
+      costPerBox: number;
+    }> = [];
+
+    for (let i = 7; i >= 0; i--) {
+      const wStart = new Date(anchorMonday);
+      wStart.setUTCDate(wStart.getUTCDate() - i * 7);
+      const wEnd = new Date(wStart);
+      wEnd.setUTCDate(wEnd.getUTCDate() + 6);
+
+      const wsKey = this.toDateKey(wStart);
+      const weKey = this.toDateKey(wEnd);
+      const inWeek = (k: string) => k >= wsKey && k <= weKey;
+
+      const wDailyEggs: Record<string, number> = {};
+      for (const el of eggLayings) {
+        const k = el.date.slice(0, 10);
+        if (!inWeek(k)) continue;
+        wDailyEggs[k] =
+          (wDailyEggs[k] || 0) +
+          (Number(el.boxes) || 0) * 360 +
+          (Number(el.cartons) || 0) * 30;
+      }
+
+      const wRecordedDays = Object.keys(wDailyEggs).length;
+      const wRecordedTotal = Object.values(wDailyEggs).reduce((s, v) => s + v, 0);
+      const wAvgDaily = wRecordedDays > 0 ? wRecordedTotal / wRecordedDays : 0;
+      const wEstEggs = wAvgDaily * 7;
+
+      const wFeed = feedBags
+        .filter((x) => inWeek(this.toDateKey(new Date(x.date))))
+        .reduce((s, x) => s + (Number(x.totalAmount) || 0), 0);
+      const wEmp = employeePayments
+        .filter((x) => inWeek(this.toDateKey(new Date(x.date))))
+        .reduce((s, x) => s + (Number(x.amount) || 0), 0);
+      const wCarton = cartons
+        .filter((x) => inWeek(this.toDateKey(new Date(x.date))))
+        .reduce((s, x) => s + (Number(x.totalAmount) || 0), 0);
+      const wVacc = vaccineApplications
+        .filter((x) => inWeek(this.toDateKey(new Date(x.dateApplied))))
+        .reduce((s, x) => s + (Number(x.totalCost) || 0), 0);
+      const wOther = otherExpenses
+        .filter((x) => inWeek(this.toDateKey(new Date(x.date))))
+        .reduce((s, x) => s + (Number(x.totalAmount) || 0), 0);
+
+      const wCost = wFeed + wEmp + wCarton + wVacc + wOther;
+      const wCostPerEgg = wEstEggs > 0 ? wCost / wEstEggs : 0;
+
+      const [, sm, sd] = wsKey.split('-');
+      weeklyHistory.push({
+        weekStart: wsKey,
+        weekEnd: weKey,
+        label: `Sem ${sd}/${sm}`,
+        recordedDays: wRecordedDays,
+        avgDailyEggs: Math.round(wAvgDaily),
+        weeklyEstimatedEggs: Math.round(wEstEggs),
+        weeklyEstimatedBoxes: Number((wEstEggs / 360).toFixed(2)),
+        productionCost: Math.round(wCost),
+        feedCost: Math.round(wFeed),
+        costPerEgg: Number(wCostPerEgg.toFixed(2)),
+        costPerCarton: Math.round(wCostPerEgg * 30),
+        costPerBox: Math.round(wCostPerEgg * 360),
+      });
+    }
+
+    const costBreakdown = [
+      {
+        key: 'feedBags',
+        label: 'Alimento (Bolsas)',
+        periodTotal: feedStats.total,
+        weeklyAmount: feedStats.weekly,
+        count: feedStats.count,
+        includedByDefault: true,
+      },
+      {
+        key: 'employeePayments',
+        label: 'Sueldos y Mano de Obra',
+        periodTotal: employeeStats.total,
+        weeklyAmount: employeeStats.weekly,
+        count: employeeStats.count,
+        includedByDefault: true,
+      },
+      {
+        key: 'cartons',
+        label: 'Maples y Cartones',
+        periodTotal: cartonStats.total,
+        weeklyAmount: cartonStats.weekly,
+        count: cartonStats.count,
+        includedByDefault: true,
+      },
+      {
+        key: 'vaccines',
+        label: 'Vacunas y Sanidad',
+        periodTotal: vaccineStats.total,
+        weeklyAmount: vaccineStats.weekly,
+        count: vaccineStats.count,
+        includedByDefault: true,
+      },
+      {
+        key: 'other',
+        label: 'Otros Gastos Operativos',
+        periodTotal: otherStats.total,
+        weeklyAmount: otherStats.weekly,
+        count: otherStats.count,
+        includedByDefault: true,
+        subCategories: Object.entries(otherSubMap)
+          .map(([name, total]) => ({ name, total, weekly: total / weeksCount }))
+          .sort((a, b) => b.total - a.total),
+      },
+      {
+        key: 'chickens',
+        label: 'Compra de Gallinas (Inversión)',
+        periodTotal: chickenStats.total,
+        weeklyAmount: chickenStats.weekly,
+        count: chickenStats.count,
+        includedByDefault: false,
+      },
+    ];
+
+    return {
+      range: {
+        weekStart: weekStartKey,
+        weekEnd: weekEndKey,
+        periodStart: periodStartKey,
+        weeksCount,
+        totalDaysInPeriod: weeksCount * 7,
+      },
+      production: {
+        recordedDaysCount,
+        totalRecordedEggs: Math.round(totalRecordedEggs),
+        totalRecordedBoxes: Number(totalRecordedBoxes.toFixed(2)),
+        avgDailyEggs: Math.round(avgDailyEggs),
+        avgDailyBoxes: Number(avgDailyBoxes.toFixed(2)),
+        weeklyEstimatedEggs: Math.round(weeklyEstimatedEggs),
+        weeklyEstimatedBoxes: Number(weeklyEstimatedBoxes.toFixed(2)),
+        activeChickensCount,
+        layingRatePercent: Number(layingRatePercent.toFixed(1)),
+      },
+      costs: {
+        periodProductionCost,
+        weeklyProductionCost,
+        costPerEgg: Number(costPerEgg.toFixed(2)),
+        costPerCarton: Number(costPerCarton.toFixed(2)),
+        costPerBox: Number(costPerBox.toFixed(2)),
+      },
+      salesReference: {
+        boxesSold: Number(periodSalesBoxes.toFixed(2)),
+        avgSalePricePerEgg: Number(avgSalePricePerEgg.toFixed(2)),
+        avgSalePricePerCarton: Number(avgSalePricePerCarton.toFixed(2)),
+        avgSalePricePerBox: Number(avgSalePricePerBox.toFixed(2)),
+      },
+      costBreakdown,
+      weeklyHistory,
+    };
+  }
 }
