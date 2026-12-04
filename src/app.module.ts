@@ -16,9 +16,10 @@ import { SupportModule } from './support/support.module';
 import { FeatureSuggestionModule } from './feature-suggestion/feature-suggestion.module';
 import { OrdersModule } from './orders/orders.module';
 import { EggPurchasesModule } from './egg-purchases/egg-purchases.module';
+import { BalancesModule } from './balances/balances.module';
 
 @Module({
-  imports: [PrismaModule, AuthModule, BuyersModule, SalesModule, EmployeesModule, FeedBagsModule, CartonsModule, VaccinesModule, ExpensesModule, EggLayingModule, ChickensModule, SupportModule, FeatureSuggestionModule, OrdersModule, EggPurchasesModule],
+  imports: [PrismaModule, AuthModule, BuyersModule, SalesModule, EmployeesModule, FeedBagsModule, CartonsModule, VaccinesModule, ExpensesModule, EggLayingModule, ChickensModule, SupportModule, FeatureSuggestionModule, OrdersModule, EggPurchasesModule, BalancesModule],
   controllers: [AppController],
   providers: [AppService],
 })
