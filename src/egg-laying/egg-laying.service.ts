@@ -51,11 +51,23 @@ export class EggLayingService {
     let boxes = Math.max(0, Math.round(Number(dto.boxes) || 0));
     let cartons = Math.max(0, Math.round(Number(dto.cartons) || 0));
 
-    // If sizes were provided and boxes/cartons were not explicitly set, derive boxes & cartons from sizes
-    if (sizeTotalBoxes > 0 && dto.boxes === undefined && dto.cartons === undefined) {
+    // If sizes were provided and total collected (boxes/cartons) was left at 0, default total collected to classified
+    if (sizeTotalBoxes > 0 && boxes === 0 && cartons === 0) {
       const totalCartons = Math.round(sizeTotalBoxes * 12);
       boxes = Math.floor(totalCartons / 12);
       cartons = totalCartons % 12;
+    }
+
+    // Auto-calculate loss from difference when both total collected and classified sizes exist
+    const rawCollectedEggs = boxes * 360 + cartons * 30;
+    const classifiedEggs = Math.round(sizeTotalBoxes * 360);
+    let finalLossEggs = lossEggs;
+    if (sizeTotalBoxes > 0 && rawCollectedEggs > classifiedEggs) {
+      const diffEggs = rawCollectedEggs - classifiedEggs;
+      // If user didn't pass explicit lossEggs or wants auto-difference, ensure broken + loss reflects difference
+      if (dto.lossEggs === undefined) {
+        finalLossEggs = Math.max(0, diffEggs - brokenEggs);
+      }
     }
 
     // Check if entry already exists (prefer explicit id if editing)
@@ -94,7 +106,7 @@ export class EggLayingService {
           N3,
           N4,
           brokenEggs,
-          lossEggs,
+          lossEggs: finalLossEggs,
           notes,
           chicken: chickenId
             ? { connect: { id: chickenId } }
@@ -115,7 +127,7 @@ export class EggLayingService {
         N3,
         N4,
         brokenEggs,
-        lossEggs,
+        lossEggs: finalLossEggs,
         notes,
         user: { connect: { id: userId } },
         ...(chickenId ? { chicken: { connect: { id: chickenId } } } : {}),
@@ -213,18 +225,20 @@ export class EggLayingService {
     const purchased = emptyBucket();
     const sold = emptyBucket();
     let unclassifiedBoxes = 0;
+    let totalRawBoxes = 0;
 
     let brokenEggs = 0;
     let lossEggs = 0;
-    let totalGoodEggs = 0;
+    let totalRawEggs = 0;
 
     type DayEntry = {
       date: string;
       produced: SizeBucket;
       purchased: SizeBucket;
       sold: SizeBucket;
+      rawBoxes: number;
       unclassifiedBoxes: number;
-      goodEggs: number;
+      rawEggs: number;
       brokenEggs: number;
       lossEggs: number;
     };
@@ -237,8 +251,9 @@ export class EggLayingService {
           produced: emptyBucket(),
           purchased: emptyBucket(),
           sold: emptyBucket(),
+          rawBoxes: 0,
           unclassifiedBoxes: 0,
-          goodEggs: 0,
+          rawEggs: 0,
           brokenEggs: 0,
           lossEggs: 0,
         };
@@ -273,19 +288,24 @@ export class EggLayingService {
       addSizes(produced, el);
 
       const equivBoxes = (Number(el.boxes) || 0) + (Number(el.cartons) || 0) / 12;
-      const unclass = Math.max(0, equivBoxes - classifiedSum);
-      day.unclassifiedBoxes += unclass;
-      unclassifiedBoxes += unclass;
+      day.rawBoxes += equivBoxes;
+      totalRawBoxes += equivBoxes;
 
-      const goodEggs = (Number(el.boxes) || 0) * 360 + (Number(el.cartons) || 0) * 30;
+      // Only mark as "unclassified / pending grading" if no size breakdown was entered yet
+      if (classifiedSum === 0 && equivBoxes > 0) {
+        day.unclassifiedBoxes += equivBoxes;
+        unclassifiedBoxes += equivBoxes;
+      }
+
+      const rawEggs = (Number(el.boxes) || 0) * 360 + (Number(el.cartons) || 0) * 30;
       const bEggs = Number(el.brokenEggs) || 0;
       const lEggs = Number(el.lossEggs) || 0;
 
-      day.goodEggs += goodEggs;
+      day.rawEggs += rawEggs;
       day.brokenEggs += bEggs;
       day.lossEggs += lEggs;
 
-      totalGoodEggs += goodEggs;
+      totalRawEggs += rawEggs;
       brokenEggs += bEggs;
       lossEggs += lEggs;
     }
@@ -323,17 +343,17 @@ export class EggLayingService {
     });
 
     const totalWasteEggs = brokenEggs + lossEggs;
-    const totalProducedWithWaste = totalGoodEggs + totalWasteEggs;
+    const totalClassifiedEggs = Math.round(produced.totalBoxes * 360);
+    const wasteDenom = Math.max(totalRawEggs, totalClassifiedEggs + totalWasteEggs);
     const wastePercent =
-      totalProducedWithWaste > 0
-        ? (totalWasteEggs / totalProducedWithWaste) * 100
-        : 0;
+      wasteDenom > 0 ? (totalWasteEggs / wasteDenom) * 100 : 0;
 
     const dailyLog = Object.values(dailyMap)
       .sort((a, b) => b.date.localeCompare(a.date))
       .map((day) => {
         const dayWaste = day.brokenEggs + day.lossEggs;
-        const denom = day.goodEggs + dayWaste;
+        const dayClassifiedEggs = Math.round(day.produced.totalBoxes * 360);
+        const denom = Math.max(day.rawEggs, dayClassifiedEggs + dayWaste);
         const dayNet: SizeBucket = roundBucket({
           Extra: day.produced.Extra + day.purchased.Extra - day.sold.Extra,
           N1: day.produced.N1 + day.purchased.N1 - day.sold.N1,
@@ -346,12 +366,13 @@ export class EggLayingService {
 
         return {
           date: day.date,
+          rawBoxes: round2(day.rawBoxes),
           produced: roundBucket(day.produced),
           purchased: roundBucket(day.purchased),
           sold: roundBucket(day.sold),
           netDay: dayNet,
           unclassifiedBoxes: round2(day.unclassifiedBoxes),
-          goodEggs: day.goodEggs,
+          goodEggs: dayClassifiedEggs > 0 ? dayClassifiedEggs : day.rawEggs,
           brokenEggs: day.brokenEggs,
           lossEggs: day.lossEggs,
           totalWasteEggs: dayWaste,
@@ -362,6 +383,7 @@ export class EggLayingService {
     return {
       month: monthPrefix,
       monthlyBySize: {
+        rawBoxes: round2(totalRawBoxes),
         produced: roundBucket(produced),
         purchased: roundBucket(purchased),
         sold: roundBucket(sold),
@@ -374,7 +396,7 @@ export class EggLayingService {
         totalWasteEggs,
         totalWasteCartons: round2(totalWasteEggs / 30),
         totalWasteBoxes: round2(totalWasteEggs / 360),
-        totalGoodEggs,
+        totalGoodEggs: totalClassifiedEggs > 0 ? totalClassifiedEggs : totalRawEggs,
         wastePercent: round2(wastePercent),
       },
       dailyLog,
