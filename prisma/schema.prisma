@@ -308,12 +308,20 @@ model Expense {
 }
 
 model EggLaying {
-  id        String   @id @default(uuid())
-  date      String
-  boxes     Int      
-  cartons   Int     
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id         String   @id @default(uuid())
+  date       String
+  boxes      Int      
+  cartons    Int     
+  Extra      Float    @default(0)
+  N1         Float    @default(0)
+  N2         Float    @default(0)
+  N3         Float    @default(0)
+  N4         Float    @default(0)
+  brokenEggs Int      @default(0) // Huevos rotos / cascados (en unidades)
+  lossEggs   Int      @default(0) // Pérdida / descarte total (en unidades)
+  notes      String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
 
   chickenId String?
   chicken   Chicken? @relation(fields: [chickenId], references: [id], onDelete: SetNull)

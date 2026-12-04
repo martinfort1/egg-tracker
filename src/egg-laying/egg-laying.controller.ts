@@ -40,6 +40,16 @@ export class EggLayingController {
   }
 
   @UseGuards(JwtGuard)
+  @Get('stock-summary/:year/:month')
+  getStockSummary(
+    @GetUser('id') userId: string,
+    @Param('year') year: string,
+    @Param('month') month: string,
+  ) {
+    return this.eggLayingService.getStockSummary(userId, parseInt(year), parseInt(month));
+  }
+
+  @UseGuards(JwtGuard)
   @Get(':id')
   findOne(@Param('id') id: string, @GetUser('id') userId: string) {
     return this.eggLayingService.findOne(id, userId);
