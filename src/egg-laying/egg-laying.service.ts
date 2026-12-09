@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateEggLayingDto } from './dto/create-egg-laying.dto';
 
@@ -36,6 +36,21 @@ export class EggLayingService {
   async create(userId: string, dto: CreateEggLayingDto) {
     const date = dto.date;
     const chickenId = dto.chickenId || null;
+
+    if (chickenId) {
+      const lot = await this.prisma.chicken.findFirst({
+        where: { id: chickenId, userId },
+        select: { id: true, hasArrived: true },
+      });
+      if (!lot) {
+        throw new NotFoundException('Lote de gallinas no encontrado');
+      }
+      if (lot.hasArrived === false) {
+        throw new BadRequestException(
+          'No se puede registrar postura de un lote que todavía no llegó a la granja',
+        );
+      }
+    }
 
     const Extra = Math.max(0, Number(dto.Extra) || 0);
     const N1 = Math.max(0, Number(dto.N1) || 0);
